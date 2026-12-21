@@ -1,6 +1,8 @@
 use strict;
 use warnings;
 use WebminCore;
+require './operations-lib.pl';
+our $JOB;
 
 our (%config, %text);
 init_config();
@@ -8,7 +10,7 @@ do './ui-lib.pl' if (-r 'ui-lib.pl');
 
 $ENV{PATH} = "/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin";
 
-our $MODULE_VERSION    = '1.0 beta';
+our $MODULE_VERSION    = '2.0';
 our $ZFS_PROFILE_PROP    = 'org.zfsguru:profile';
 our $ZFS_ACL_USERS_PROP  = 'org.zfsguru:acl_users';
 our @ZFS_PROP_LIST       = qw(acltype aclinherit aclmode xattr atime);
@@ -59,22 +61,22 @@ sub _normalize_path
 {
     my ($p) = @_;
     return '' if (!defined $p);
-    $p =~ s{/\z}{} if (length($p) > 1);
+    $p =~ s{/+\z}{} if (length($p) > 1);
+    return '/' if $p eq '' && $_[0] =~ m{^/};
     return $p;
 }
 
-sub _run_cmd_mod
+sub _write_zfs
 {
     my ($cmd) = @_;
-    my $out = &backquote_command("$cmd 2>/dev/null");
-    $out =~ s/\s+\z//;
-    return $out;
+    my $out = &backquote_command("$cmd 2>&1");
+    return defined($out) && $? == 0;
 }
 
 sub _sanitize_user_list
 {
     my ($val) = @_;
-    my @raw = split(/[\0,\s]+/, ($val || ''));
+    my @raw = split(/[\0,\s]+/, ($val // ''));
     my %seen;
     my @users;
     foreach my $u (@raw) {
@@ -131,14 +133,14 @@ sub normalize_acl_user_token
 sub parse_acl_users_prop
 {
     my ($val) = @_;
-    my @raw = split(/[\0,\s]+/, ($val || ''));
+    my @raw = split(/[\0,\s]+/, ($val // ''));
     my @users;
     my $jail_uid = '';
     my $jail_gid = '';
     my $custom_mode_file = '';
     my $custom_mode_dir = '';
     foreach my $token (@raw) {
-        next if (!$token || $token eq '');
+        next if ($token eq '');
         if ($token =~ /^JUID([0-9]+)$/) {
             $jail_uid = $1;
         }
@@ -148,8 +150,8 @@ sub parse_acl_users_prop
         elsif ($token =~ /^CMODE_FILE:([0-7]{3})$/) {
             $custom_mode_file = $1 if validate_posix_mode($1);
         }
-        elsif ($token =~ /^CMODE_DIR:([0-7]{3})$/) {
-            $custom_mode_dir = $1 if validate_posix_mode($1);
+        elsif ($token =~ /^CMODE_DIR:(2?[0-7]{3})$/) {
+            $custom_mode_dir = $1 if validate_posix_mode($1,1);
         }
         elsif ($token =~ /^[a-zA-Z0-9._-]+$/) {
             push @users, $token;
@@ -171,7 +173,7 @@ sub build_acl_users_prop_value
     if (defined($custom_mode_file) && $custom_mode_file ne '' && validate_posix_mode($custom_mode_file)) {
         push @users, "CMODE_FILE:".$custom_mode_file;
     }
-    if (defined($custom_mode_dir) && $custom_mode_dir ne '' && validate_posix_mode($custom_mode_dir)) {
+    if (defined($custom_mode_dir) && $custom_mode_dir ne '' && validate_posix_mode($custom_mode_dir,1)) {
         push @users, "CMODE_DIR:".$custom_mode_dir;
     }
     return join(' ', @users);
@@ -179,25 +181,24 @@ sub build_acl_users_prop_value
 
 sub validate_posix_mode
 {
-    my ($mode) = @_;
-    return 0 if (!defined $mode || $mode eq '');
-    return 1 if ($mode =~ /^[0-7]{3}$/);
-    return 0;
+    my ($mode,$directory) = @_;
+    return 0 unless defined $mode;
+    return $directory ? $mode =~ /\A2?[0-7]{3}\z/ : $mode =~ /\A[0-7]{3}\z/;
 }
 
 sub parse_custom_modes_prop
 {
     my ($val) = @_;
-    my @raw = split(/[\0,\s]+/, ($val || ''));
+    my @raw = split(/[\0,\s]+/, ($val // ''));
     my $custom_file = '';
     my $custom_dir = '';
     foreach my $token (@raw) {
-        next if (!$token || $token eq '');
+        next if ($token eq '');
         if ($token =~ /^CMODE_FILE:([0-7]{3})$/) {
             $custom_file = $1 if validate_posix_mode($1);
         }
-        elsif ($token =~ /^CMODE_DIR:([0-7]{3})$/) {
-            $custom_dir = $1 if validate_posix_mode($1);
+        elsif ($token =~ /^CMODE_DIR:(2?[0-7]{3})$/) {
+            $custom_dir = $1 if validate_posix_mode($1,1);
         }
     }
     return ($custom_file, $custom_dir);
@@ -210,7 +211,7 @@ sub build_custom_modes_prop_value
     if (defined($custom_file) && $custom_file ne '' && validate_posix_mode($custom_file)) {
         push @modes, "CMODE_FILE:".$custom_file;
     }
-    if (defined($custom_dir) && $custom_dir ne '' && validate_posix_mode($custom_dir)) {
+    if (defined($custom_dir) && $custom_dir ne '' && validate_posix_mode($custom_dir,1)) {
         push @modes, "CMODE_DIR:".$custom_dir;
     }
     return join(' ', @modes);
@@ -222,59 +223,39 @@ sub get_mountpoints
     my $out = _run_cmd("mount");
     foreach my $line (split(/\n/, $out)) {
         next if ($line =~ /^\s*$/);
-        my @f = split(/\s+/, $line);
-        next if (@f < 3);
-        my $mp = _normalize_path($f[2]);
+        next unless $line =~ /^.+? on (\/.*?) (?:\(|type )/;
+        my $mp = _normalize_path($1);
         $mounts{$mp} = 1 if ($mp ne '');
     }
     return \%mounts;
 }
 
-sub dataset_for_mountpoint
+sub mounted_datasets
 {
-    my ($mp) = @_;
-    $mp = _normalize_path($mp);
-    return undef if (!$mp);
-    my $out = _run_cmd("zfs list -H -o name,mountpoint");
+    my %datasets;
+    my $out = _run_cmd("zfs list -H -o name,mounted,mountpoint -t filesystem");
     foreach my $line (split(/\n/, $out)) {
-        next if ($line =~ /^\s*$/);
-        my ($ds, $mpp) = split(/\s+/, $line, 2);
-        next if (!defined $mpp);
-        $mpp = _normalize_path($mpp);
-        return $ds if ($mpp eq $mp);
+        my ($ds, $mounted, $mp) = split(/\t/, $line, 3);
+        next unless defined $mp && $mounted eq 'yes' && $mp =~ m{^/};
+        $datasets{_normalize_path($mp)} = $ds;
     }
-    return undef;
+    return \%datasets;
 }
 
 sub resolve_dataset_from_path
 {
-    my ($path) = @_;
-    $path = _normalize_path($path);
-    return (undef, undef) if (!$path);
-    my $out = _run_cmd("zfs list -H -o name,mountpoint -t filesystem");
-    my $best_len = -1;
-    my ($best_ds, $best_mp) = (undef, undef);
-    foreach my $line (split(/\n/, $out)) {
-        next if ($line =~ /^\s*$/);
-        my ($ds, $mp) = split(/\s+/, $line, 2);
-        next if (!defined $mp);
-        $mp = _normalize_path($mp);
-        next if ($mp eq '' || $mp eq '-');
-        my $match = ($path eq $mp);
-        if (!$match) {
-            my $prefix = ($mp eq '/') ? '/' : $mp.'/';
-            $match = (index($path, $prefix) == 0);
-        }
-        if ($match) {
-            my $len = length($mp);
-            if ($len > $best_len) {
-                $best_len = $len;
-                $best_ds = $ds;
-                $best_mp = $mp;
-            }
-        }
+    my ($path, $mounts, $datasets) = @_;
+    $mounts //= get_mountpoints();
+    $datasets //= mounted_datasets();
+    my $mp = _normalize_path($path);
+    # Stop at the nearest mount, including non-ZFS filesystems.
+    while ($mp =~ m{^/}) {
+        return ($datasets->{$mp}, $mp) if $mounts->{$mp} || $datasets->{$mp};
+        last if $mp eq '/';
+        $mp =~ s{/[^/]*$}{};
+        $mp ||= '/';
     }
-    return ($best_ds, $best_mp);
+    return (undef, undef);
 }
 
 sub detect_profile_from_dataset
@@ -282,7 +263,7 @@ sub detect_profile_from_dataset
     my ($ds) = @_;
     return 'MEDIA' if (!$ds);
     my $val = _run_cmd("zfs get -H -o value $ZFS_PROFILE_PROP "._quote_shell($ds));
-    $val = uc($val || '');
+    $val = uc($val // '');
     return ($val eq 'EXEC' || $val eq 'MEDIA' || $val eq 'JAILMEDIA' || $val eq 'JAILEXEC') ? $val : 'MEDIA';
 }
 
@@ -293,16 +274,17 @@ sub set_profile_for_dataset
     $profile = uc($profile || '');
     return 0 if ($profile ne 'MEDIA' && $profile ne 'EXEC' && $profile ne 'JAILMEDIA' && $profile ne 'JAILEXEC');
     my $prop = $ZFS_PROFILE_PROP."=".$profile;
-    _run_cmd("zfs set "._quote_shell($prop)." "._quote_shell($ds));
-    return 1;
+    return _write_zfs("zfs set "._quote_shell($prop)." "._quote_shell($ds));
 }
 
 sub get_acl_users_for_dataset
 {
     my ($ds) = @_;
     return '' if (!$ds);
-    my $val = _run_cmd("zfs get -H -o value $ZFS_ACL_USERS_PROP "._quote_shell($ds));
-    return '' if (!$val || $val eq '-');
+    my ($rc, $val) = _cmd_out("zfs get -H -o value $ZFS_ACL_USERS_PROP "._quote_shell($ds));
+    return undef if $rc;
+    $val =~ s/\s+\z//;
+    return '' if (!defined $val || $val eq '-');
     return $val;
 }
 
@@ -310,15 +292,12 @@ sub set_acl_users_for_dataset
 {
     my ($ds, $val) = @_;
     return 0 if (!$ds);
-    my @users = _sanitize_user_list($val);
-    if (!@users) {
-        _run_cmd("zfs inherit "._quote_shell($ZFS_ACL_USERS_PROP)." "._quote_shell($ds));
-        return 1;
+    my $line = build_acl_users_prop_value(parse_acl_users_prop($val));
+    if ($line eq '') {
+        return _write_zfs("zfs inherit "._quote_shell($ZFS_ACL_USERS_PROP)." "._quote_shell($ds));
     }
-    my $line = join(' ', @users);
     my $prop = $ZFS_ACL_USERS_PROP."=".$line;
-    _run_cmd("zfs set "._quote_shell($prop)." "._quote_shell($ds));
-    return 1;
+    return _write_zfs("zfs set "._quote_shell($prop)." "._quote_shell($ds));
 }
 
 sub list_smb_group_users
@@ -482,7 +461,7 @@ sub profile_modes
     
     # If custom modes are provided and valid, use them
     if (defined($custom_file) && $custom_file ne '' && validate_posix_mode($custom_file)) {
-        if (defined($custom_dir) && $custom_dir ne '' && validate_posix_mode($custom_dir)) {
+        if (defined($custom_dir) && $custom_dir ne '' && validate_posix_mode($custom_dir,1)) {
             return ($custom_dir, $custom_file);
         }
         elsif (!defined($custom_dir) || $custom_dir eq '') {
@@ -492,7 +471,7 @@ sub profile_modes
             return ($default_dir, $custom_file);
         }
     }
-    if (defined($custom_dir) && $custom_dir ne '' && validate_posix_mode($custom_dir)) {
+    if (defined($custom_dir) && $custom_dir ne '' && validate_posix_mode($custom_dir,1)) {
         # Only custom dir mode provided, use default file for profile
         $profile = uc($profile || '');
         my ($default_dir, $default_file) = _profile_modes_default($profile);
@@ -532,9 +511,15 @@ sub zfs_props_for_dataset
 {
     my ($ds) = @_;
     return [] if (!$ds);
+    my $out = _run_cmd("zfs get -H -o property,value ".join(',', @ZFS_PROP_LIST)." "._quote_shell($ds));
+    my %values;
+    foreach my $line (split(/\n/, $out)) {
+        my ($key, $value) = split(/\t/, $line, 2);
+        $values{$key} = $value if defined $value;
+    }
     my @rows;
     foreach my $p (@ZFS_PROP_LIST) {
-        my $v = _run_cmd("zfs get -H -o value $p "._quote_shell($ds));
+        my $v = $values{$p} // '';
         $v = "(unsupported/unknown)" if ($v eq '');
         push @rows, [ $p, $v ];
     }
@@ -561,8 +546,7 @@ sub set_zfs_prop_for_dataset
     my %allowed = map { $_ => 1 } @{ $opts->{$prop} };
     return 0 if (!$allowed{$val});
     my $propstr = $prop."=".$val;
-    _run_cmd("zfs set "._quote_shell($propstr)." "._quote_shell($ds));
-    return 1;
+    return _write_zfs("zfs set "._quote_shell($propstr)." "._quote_shell($ds));
 }
 
 sub detect_target_info
@@ -586,46 +570,26 @@ sub detect_target_info
     $info{exists} = (-e $target) ? 1 : 0;
     return \%info if (!$info{exists});
 
-    my $mounts = get_mountpoints();
-    if ($mounts->{_normalize_path($target)}) {
+    $info{datasets} = mounted_datasets();
+    my ($ds, $mp) = resolve_dataset_from_path($target, get_mountpoints(), $info{datasets});
+    $info{dataset} = $ds // '';
+    if (defined $mp && $mp eq _normalize_path($target)) {
         $info{type} = 'FILESYSTEM';
-        $info{mountpoint} = _normalize_path($target);
-        $info{dataset} = dataset_for_mountpoint($info{mountpoint}) || '';
+        $info{mountpoint} = $mp;
     }
-    elsif (-d $target) {
-        $info{type} = 'DIRECTORY';
-    }
-    elsif (-f $target) {
-        $info{type} = 'FILE';
-    }
-
-    if (!$info{dataset}) {
-        my ($ds, $mp) = resolve_dataset_from_path($target);
-        $info{dataset} = $ds if ($ds);
-        $info{mountpoint} = $mp if ($mp);
+    else {
+        $info{type} = -d $target ? 'DIRECTORY' : -f $target ? 'FILE' : 'OTHER';
+        $info{mountpoint} = $mp if $ds;
     }
 
     if ($info{dataset}) {
         $info{profile} = detect_profile_from_dataset($info{dataset});
-        $info{acl_users} = get_acl_users_for_dataset($info{dataset});
+        my $policy = get_acl_users_for_dataset($info{dataset});
+        $info{policy_error} = !defined $policy;
+        $info{acl_users} = $policy // '';
     }
 
-    # Extract custom modes from acl_users if present
-    my $custom_mode_file = '';
-    my $custom_mode_dir = '';
-    if ($info{acl_users}) {
-        my @raw = split(/[\0,\s]+/, $info{acl_users});
-        foreach my $token (@raw) {
-            next if (!$token || $token eq '');
-            if ($token =~ /^CMODE_FILE:([0-7]{3})$/) {
-                $custom_mode_file = $1 if validate_posix_mode($1);
-            }
-            elsif ($token =~ /^CMODE_DIR:([0-7]{3})$/) {
-                $custom_mode_dir = $1 if validate_posix_mode($1);
-            }
-        }
-    }
-
+    my ($custom_mode_file, $custom_mode_dir) = parse_custom_modes_prop($info{acl_users});
     my ($mode_dir, $mode_file) = profile_modes($info{profile}, $custom_mode_file, $custom_mode_dir);
     $info{mode_dir} = $mode_dir;
     $info{mode_file} = $mode_file;
@@ -634,6 +598,7 @@ sub detect_target_info
 
     my @st = stat($target);
     if (@st) {
+        $info{actual_mode} = sprintf('%o', $st[2] & 07777);
         $info{posix_uid} = $st[4];
         $info{posix_gid} = $st[5];
     }
@@ -662,7 +627,7 @@ our ($UR_MODE, $UR_ADD, $UR_REM, $UR_CREATE_FLAG);
 sub _log_line
 {
     my ($msg) = @_;
-    push @RUN_LOG, $msg;
+    push @RUN_LOG, $msg unless $RUN_LOG_FH;
     if ($RUN_LOG_FH) {
         print $RUN_LOG_FH $msg."\n";
     }
@@ -678,13 +643,20 @@ sub run_setfacl
 {
     my (@args) = @_;
     if ($DRY_RUN) {
-        _log_line("DRY-RUN: setfacl "._cmd_str(@args));
+        if ($JOB) {
+            my @op = @args;
+            pop @op;
+            push @{$JOB->{commands}}, \@op;
+        }
+        _log_line("DRY-RUN: setfacl "._cmd_str(@args)) unless $JOB && $JOB->{prefix} && !$JOB->{keep_logs};
         return 0;
     }
     my $cmd = "setfacl "._cmd_str(@args);
     my $out = &backquote_command("$cmd 2>&1");
-    my $rc = $? >> 8;
+    my $rc = ($? >> 8) || (($? || !defined $out) ? 1 : 0);
     if ($rc) {
+        $STAT{stat_write_errors}++;
+        $out //= '';
         _log_line("ERROR: $cmd failed (rc=$rc)");
         $out =~ s/\s+\z//;
         _log_line("ERROR: $out") if ($out ne '');
@@ -696,23 +668,16 @@ sub _cmd_out
 {
     my ($cmd) = @_;
     my $out = &backquote_command("$cmd 2>/dev/null");
-    my $rc = $? >> 8;
+    my $rc = ($? >> 8) || (($? || !defined $out) ? 1 : 0);
     return ($rc, $out);
 }
 
 sub _run_cmd
 {
     my ($cmd) = @_;
-    my $out = &backquote_command("$cmd 2>/dev/null");
+    my $out = &backquote_command("$cmd 2>/dev/null") // '';
     $out =~ s/\s+\z//;
     return $out;
-}
-
-sub normalize_mode_str
-{
-    my ($s) = @_;
-    $s =~ s/^0+// if (defined $s);
-    return $s || "0";
 }
 
 sub reset_stats
@@ -730,6 +695,8 @@ sub reset_stats
         stat_zfs_props_changed => 0,
         stat_missing_objects   => 0,
         stat_acl_read_errors   => 0,
+        stat_write_errors      => 0,
+        stat_scan_errors       => 0,
         stat_user_rights_changed => 0,
         stat_userace_missing   => 0,
     );
@@ -847,10 +814,11 @@ sub apply_profile
 
 sub get_acl_safe
 {
-    my ($p) = @_;
+    my ($p,$numeric) = @_;
     return (1, undef) if (!-e $p);
-    my ($rc, $out) = _cmd_out("getfacl -q "._quote_shell($p));
-    return ($rc, $out);
+    my ($rc, $out) = _cmd_out("getfacl -q ".($numeric ? "-n " : "")._quote_shell($p));
+    return (2, undef) if $rc || !$out;
+    return (0, $out);
 }
 
 sub get_acl_base_lines
@@ -900,7 +868,7 @@ sub merge_unique_users_nl
     my ($list) = @_;
     my %seen;
     my @out;
-    foreach my $u (split(/\n/, $list || "")) {
+    foreach my $u (split(/\n/, $list // "")) {
         next if ($u eq "");
         next if ($seen{$u}++);
         push @out, $u;
@@ -912,12 +880,12 @@ sub subtract_users_nl
 {
     my ($list, $rm_list) = @_;
     my %rm;
-    foreach my $u (split(/\n/, $rm_list || "")) {
+    foreach my $u (split(/\n/, $rm_list // "")) {
         next if ($u eq "");
         $rm{$u} = 1;
     }
     my @out;
-    foreach my $u (split(/\n/, $list || "")) {
+    foreach my $u (split(/\n/, $list // "")) {
         next if ($u eq "");
         push @out, $u if (!$rm{$u});
     }
@@ -927,7 +895,7 @@ sub subtract_users_nl
 sub users_nl_to_csv
 {
     my ($list) = @_;
-    my @u = grep { $_ ne "" } split(/\n/, $list || "");
+    my @u = grep { $_ ne "" } split(/\n/, $list // "");
     return join(",", @u);
 }
 
@@ -947,18 +915,6 @@ sub count_dup_users
     return $c;
 }
 
-sub user_exists_in_acl
-{
-    my ($acl, $user) = @_;
-    my $norm = normalize_acl_user_token($user);
-    return 0 if (!defined $norm || $norm eq '');
-    foreach my $line (split(/\n/, $acl || "")) {
-        $line =~ s/^\s+|\s+$//g;
-        return 1 if ($line =~ /^user:\Q$norm\E:/);
-    }
-    return 0;
-}
-
 sub acl_precheck
 {
     my ($mode, $isdir, $acl, $reqcsv) = @_;
@@ -969,7 +925,7 @@ sub acl_precheck
     my $want_flags = $isdir ? $DIR_FLAGS : $FILE_FLAGS;
 
     my %req;
-    foreach my $u (split(/,/, $reqcsv || "")) {
+    foreach my $u (split(/,/, $reqcsv // "")) {
         next if ($u eq "");
         $req{$u} = 1;
     }
@@ -978,6 +934,7 @@ sub acl_precheck
     my %ok_user;
     my %uc;
     my ($ok_owner, $ok_group, $ok_every) = (0, 0, 0);
+    # Inheritance origin is independent of the effective permissions.
     my $bad = 0;
 
     foreach my $line (split(/\n/, $acl || "")) {
@@ -988,10 +945,11 @@ sub acl_precheck
         my $subj = $a[0] // "";
         if ($subj eq "owner@" || $subj eq "group@" || $subj eq "everyone@") {
             $count{$subj}++;
-            if ($mode eq "strict" && $count{$subj} > 1) { $bad = 1; }
+            if ($count{$subj} > 1 || ($a[3] // '') ne 'allow') { $bad = 1; next; }
             my $perms = $a[1] // "";
             my $flags = $a[2] // "";
-            my $ok_flags = ($flags eq $want_flags || $flags =~ /^fdi/ || $flags =~ /^fd[i-]*/);
+            $flags =~ s/I$/-/;
+            my $ok_flags = $flags eq $want_flags;
             if ($subj eq "owner@" && $perms eq $op && $ok_flags) { $ok_owner = 1; next; }
             if ($subj eq "group@" && $perms eq $gp && $ok_flags) { $ok_group = 1; next; }
             if ($subj eq "everyone@" && $perms eq $ep && $ok_flags) { $ok_every = 1; next; }
@@ -1004,10 +962,11 @@ sub acl_precheck
             my $perms = $a[2] // "";
             my $flags = $a[3] // "";
             $uc{$user}++;
-            my $ok_flags = ($flags eq $want_flags || $flags =~ /^fdi/ || $flags =~ /^fd[i-]*/);
+            $flags =~ s/I$/-/;
+            my $ok_flags = $flags eq $want_flags;
             if ($uc{$user} > 1) { $bad = 1; }
             if ($mode eq "strict" && !$req{$user}) { $bad = 1; next; }
-            if ($perms eq $up && $ok_flags) { $ok_user{$user} = 1; next; }
+            if ($perms eq $up && $ok_flags && ($a[4] // '') eq 'allow') { $ok_user{$user} = 1; next; }
             $bad = 1 if ($mode eq "strict");
             next;
         }
@@ -1024,7 +983,7 @@ sub acl_precheck
 sub build_user_ace_list
 {
     my ($users_nl, $isdir) = @_;
-    my @u = grep { $_ ne "" } split(/\n/, $users_nl || "");
+    my @u = grep { $_ ne "" } split(/\n/, $users_nl // "");
     my @aces;
     foreach my $u (@u) {
         my $norm = normalize_acl_user_token($u);
@@ -1042,30 +1001,19 @@ sub build_user_ace_list
 sub apply_baseline_and_users
 {
     my ($obj, $isdir, $users_nl) = @_;
-    run_setfacl("-b", $obj);
-    if ($isdir) {
-        my $base = "owner\@:$DIR_OWNER_PERMS:$DIR_FLAGS:allow,".
-                   "group\@:$DIR_GROUP_PERMS:$DIR_FLAGS:allow,".
-                   "everyone\@:$DIR_EVERY_PERMS:$DIR_FLAGS:allow";
-        my $users_aces = build_user_ace_list($users_nl, 1);
-        my $set = $users_aces ? "$base,$users_aces" : $base;
-        run_setfacl("-m", $set, $obj);
-    }
-    else {
-        my $base = "owner\@:$FILE_OWNER_PERMS:$FILE_FLAGS:allow,".
-                   "group\@:$FILE_GROUP_PERMS:$FILE_FLAGS:allow,".
-                   "everyone\@:$FILE_EVERY_PERMS:$FILE_FLAGS:allow";
-        my $users_aces = build_user_ace_list($users_nl, 0);
-        my $set = $users_aces ? "$base,$users_aces" : $base;
-        run_setfacl("-m", $set, $obj);
-    }
+    my ($owner, $group, $everyone, $flags) = $isdir
+        ? ($DIR_OWNER_PERMS, $DIR_GROUP_PERMS, $DIR_EVERY_PERMS, $DIR_FLAGS)
+        : ($FILE_OWNER_PERMS, $FILE_GROUP_PERMS, $FILE_EVERY_PERMS, $FILE_FLAGS);
+    my $base = "owner\@:$owner:$flags:allow,group\@:$group:$flags:allow,everyone\@:$everyone:$flags:allow";
+    my $aces = build_user_ace_list($users_nl, $isdir);
+    return run_setfacl("-b", "-m", $aces ? "$base,$aces" : $base, $obj);
 }
 
 sub normalize_acl_if_bad
 {
-    my ($obj, $acltxt, $isdir, $enf_nl, $rm_nl, $strict) = @_;
-    my $req_nl = $enf_nl || "";
-    if ($rm_nl) {
+    my ($obj, $acltxt, $isdir, $enf_nl, $rm_nl, $strict, $extra_users) = @_;
+    my $req_nl = $enf_nl // "";
+    if (defined $rm_nl && $rm_nl ne '') {
         $req_nl = subtract_users_nl($req_nl, $rm_nl);
     }
     my $reqcsv = users_nl_to_csv($req_nl);
@@ -1076,8 +1024,6 @@ sub normalize_acl_if_bad
         return 1 if (acl_precheck("policy", $isdir, $acltxt, $reqcsv));
     }
     my $dup = count_dup_users($acltxt);
-    $STAT{stat_dup_users_removed} += $dup if ($dup > 0);
-
     my $users_nl = "";
     if ($strict) {
         $users_nl = $req_nl;
@@ -1085,9 +1031,15 @@ sub normalize_acl_if_bad
     else {
         my $exist_nl = extract_unique_users($acltxt);
         $users_nl = merge_unique_users_nl(join("\n", grep { $_ ne "" } ($exist_nl, $req_nl)));
-        $users_nl = subtract_users_nl($users_nl, $rm_nl) if ($rm_nl);
+        $users_nl = subtract_users_nl($users_nl, $rm_nl) if (defined $rm_nl && $rm_nl ne '');
     }
-    apply_baseline_and_users($obj, $isdir, $users_nl);
+    my %present = map { $_ => 1 } split(/\n/, $users_nl);
+    my @extra = grep { !$present{$_}++ } split(/\s+/, $extra_users // '');
+    $users_nl = join("\n", $users_nl, @extra) if @extra;
+    return 2 if apply_baseline_and_users($obj, $isdir, $users_nl);
+    $STAT{stat_users_added} += scalar @extra;
+    $LAST_MOD_MASK |= 4 if @extra;
+    $STAT{stat_dup_users_removed} += $dup;
     $STAT{stat_acl_normalized}++;
     return 0;
 }
@@ -1096,6 +1048,7 @@ sub reset_acl_baseline_only
 {
     my ($obj, $acltxt, $isdir) = @_;
     return 1 if (acl_precheck("baseline", $isdir, $acltxt, ""));
+    return 2 if apply_baseline_and_users($obj, $isdir, "");
     my $exist_nl = extract_unique_users($acltxt);
     if ($exist_nl ne "") {
         my $cnt = scalar(grep { $_ ne "" } split(/\n/, $exist_nl));
@@ -1103,47 +1056,30 @@ sub reset_acl_baseline_only
     }
     my $dup = count_dup_users($acltxt);
     $STAT{stat_dup_users_removed} += $dup if ($dup > 0);
-    apply_baseline_and_users($obj, $isdir, "");
     return 0;
 }
 
 sub add_users_acl
 {
     my ($users, $obj, $acltxt, $isdir) = @_;
-    my $add_list = "";
-    my $changed = 0;
-    foreach my $u (split(/\s+/, $users || "")) {
-        next if ($u eq "");
-        my $norm = normalize_acl_user_token($u);
-        next if (!defined $norm || $norm eq '');
-        next if (user_exists_in_acl($acltxt, $u));
-        my $ace;
-        if ($isdir) {
-            $ace = "user:$norm:$DIR_USER_PERMS:$DIR_FLAGS:allow";
-        }
-        else {
-            $ace = "user:$norm:$FILE_USER_PERMS:$FILE_FLAGS:allow";
-        }
-        $add_list = $add_list ? "$add_list,$ace" : $ace;
-        $STAT{stat_users_added}++;
-        $changed = 1;
-        $acltxt .= "\nuser:$norm:";
-    }
-    if ($add_list ne "") {
-        run_setfacl("-m", $add_list, $obj);
-    }
-    return $changed ? 0 : 1;
+    my %present = map { $_ => 1 } split(/\n/, extract_unique_users($acltxt));
+    my @new = grep { !$present{$_}++ } split(/\s+/, $users // '');
+    return 1 unless @new;
+    my $aces = build_user_ace_list(join("\n", @new), $isdir);
+    return 2 if run_setfacl("-m", $aces, $obj);
+    $STAT{stat_users_added} += scalar @new;
+    return 0;
 }
 
 sub remove_users_acl_rebuild
 {
     my ($users_to_remove, $obj, $acltxt, $isdir) = @_;
     my $existing_nl = extract_unique_users($acltxt);
-    return 1 if (!$existing_nl);
+    return 1 if ($existing_nl eq '');
 
-    my %rm = map { $_ => 1 } grep { $_ ne "" } split(/\s+/, $users_to_remove || "");
+    my %rm = map { $_ => 1 } grep { $_ ne "" } split(/\s+/, $users_to_remove // "");
     my @removed;
-    foreach my $u (split(/\n/, $existing_nl || "")) {
+    foreach my $u (split(/\n/, $existing_nl // "")) {
         push @removed, $u if ($rm{$u});
     }
     return 1 if (!@removed);
@@ -1166,15 +1102,15 @@ sub remove_users_acl_rebuild
             }
             if (@del) {
                 my $del_list = join(",", @del);
-                run_setfacl("-x", $del_list, $obj);
+                return 2 if run_setfacl("-x", $del_list, $obj);
             }
             $STAT{stat_users_removed} += $removed_cnt;
             return 0;
         }
     }
 
-    $STAT{stat_dup_users_removed} += $dup if ($dup > 0);
-    apply_baseline_and_users($obj, $isdir, $filtered_users_nl);
+    return 2 if apply_baseline_and_users($obj, $isdir, $filtered_users_nl);
+    $STAT{stat_dup_users_removed} += $dup;
     $STAT{stat_users_removed} += $removed_cnt;
     return 0;
 }
@@ -1218,96 +1154,53 @@ sub perm_modify
 sub update_user_rights_acl
 {
     my ($users, $obj, $acltxt, $isdir) = @_;
-    my $changed = 0;
-    my @del_list;
-    my @set_list;
-    my @create_list;
-
-    foreach my $u (split(/\s+/, $users || "")) {
-        next if ($u eq "");
-        my $uline = "";
-        foreach my $line (split(/\n/, $acltxt || "")) {
-            $line =~ s/^\s+|\s+$//g;
-            if ($line =~ /^user:\Q$u\E:/) { $uline = $line; last; }
-        }
-        if ($uline eq "") {
+    my (%entries, @del, @set);
+    foreach my $line (split(/\n/, $acltxt)) {
+        $line =~ s/^\s+|\s+$//g;
+        next unless $line =~ /^user:([^:]+):[^:]+:[^:]*:allow$/;
+        push @{ $entries{$1} }, $line;
+    }
+    my ($add, $rem) = ($UR_ADD, $UR_REM);
+    unless ($isdir) {
+        $add =~ s/D//g;
+        $rem =~ s/D//g;
+    }
+    foreach my $u (split(/\s+/, $users // '')) {
+        if (!$entries{$u}) {
             $STAT{stat_userace_missing}++;
-            if ($UR_CREATE_FLAG && $UR_MODE eq "add") {
-                my ($base_perms, $flags);
-                if ($isdir) { $base_perms = $DIR_USER_PERMS; $flags = $DIR_FLAGS; }
-                else { $base_perms = $FILE_USER_PERMS; $flags = $FILE_FLAGS; }
-                my $add = $UR_ADD;
-                my $rem = $UR_REM;
-                if (!$isdir) {
-                    $add =~ s/D//g;
-                    $rem =~ s/D//g;
-                }
-                my $new_perms = perm_modify($base_perms, $add, $rem);
-                push @create_list, "user:$u:$new_perms:$flags:allow";
-                $STAT{stat_user_rights_changed}++;
-                $changed = 1;
-            }
+            next unless $UR_CREATE_FLAG && $UR_MODE eq "add";
+            my ($base, $flags) = $isdir ? ($DIR_USER_PERMS, $DIR_FLAGS) : ($FILE_USER_PERMS, $FILE_FLAGS);
+            my $new = perm_modify($base, $add, $rem);
+            push @set, "user:$u:$new:$flags:allow";
             next;
         }
-        my @parts = split(/:/, $uline);
-        my $cur_perms = $parts[2] // "";
-        my $add = $UR_ADD;
-        my $rem = $UR_REM;
-        if (!$isdir) {
-            $add =~ s/D//g;
-            $rem =~ s/D//g;
-        }
-        my $new_perms = perm_modify($cur_perms, $add, $rem);
-        if ($new_perms ne $cur_perms) {
-            push @del_list, $uline;
-            if ($isdir) {
-                push @set_list, "user:$u:$new_perms:$DIR_FLAGS:allow";
-            }
-            else {
-                push @set_list, "user:$u:$new_perms:$FILE_FLAGS:allow";
-            }
-            $STAT{stat_user_rights_changed}++;
-            $changed = 1;
+        foreach my $line (@{ $entries{$u} }) {
+            my (undef, undef, $perms, $flags) = split(/:/, $line);
+            my $new = perm_modify($perms, $add, $rem);
+            next if $new eq $perms;
+            push @del, $line;
+            push @set, "user:$u:$new:$flags:allow";
         }
     }
-
-    if (@create_list) {
-        run_setfacl("-m", join(",", @create_list), $obj);
-    }
-    if (@del_list) {
-        run_setfacl("-x", join(",", @del_list), $obj);
-    }
-    if (@set_list) {
-        run_setfacl("-m", join(",", @set_list), $obj);
-    }
-    return $changed ? 0 : 1;
+    return 1 unless @set;
+    my @args = @del ? ("-x", join(",", @del)) : ();
+    return 2 if run_setfacl(@args, "-m", join(",", @set), $obj);
+    $STAT{stat_user_rights_changed} += scalar @set;
+    return 0;
 }
 
 sub posix_reset
 {
     my ($p, $isdir) = @_;
-    return 2 if (!-e $p);
-    if (!defined $isdir) {
-        $isdir = (-d $p) ? 1 : 0;
-    }
-    my $want_uid = $POSIX_UID;
-    my $want_gid = $POSIX_GID;
-    if (!$MODE_DIR || !$MODE_FILE) {
-        if ($PROFILE eq "JAILEXEC") { $MODE_DIR ||= "2775"; $MODE_FILE ||= "775"; }
-        elsif ($PROFILE eq "JAILMEDIA") { $MODE_DIR ||= "2775"; $MODE_FILE ||= "664"; }
-        elsif ($PROFILE eq "EXEC") { $MODE_DIR ||= "775"; $MODE_FILE ||= "755"; }
-        else { $MODE_DIR ||= "775"; $MODE_FILE ||= "644"; }
-    }
-    my $want_mode = $isdir ? $MODE_DIR : $MODE_FILE;
     my @st = stat($p);
-    return 3 if (!@st);
+    return 3 if !@st;
+    $isdir = -d _ unless defined $isdir;
+    my ($want_uid, $want_gid) = ($POSIX_UID, $POSIX_GID);
+    my $want_mode = $isdir ? $MODE_DIR : $MODE_FILE;
     my $cur_uid = $st[4];
     my $cur_gid = $st[5];
-    my $cur_mode = sprintf("%o", $st[2] & 07777);
-    my $cur_mode_n = normalize_mode_str($cur_mode);
-    my $want_mode_n = normalize_mode_str($want_mode);
-    my $cur_oct = oct($cur_mode_n);
-    my $want_oct = oct($want_mode_n);
+    my $cur_oct = $st[2] & 07777;
+    my $want_oct = oct($want_mode);
     my $changed = 0;
     if (defined $want_uid && defined $want_gid) {
         if ($cur_uid != $want_uid || $cur_gid != $want_gid) {
@@ -1317,9 +1210,9 @@ sub posix_reset
             $changed = 1;
         }
     }
-    if ($cur_oct != $want_oct) {
+    if ($cur_oct != $want_oct || ($changed && ($want_oct & 06000))) {
         if (!$DRY_RUN) {
-            chmod(oct($want_mode_n), $p) || return 5;
+            chmod($want_oct, $p) || return 5;
         }
         $changed = 1;
     }
@@ -1329,18 +1222,37 @@ sub posix_reset
 sub apply_mode_to_obj
 {
     my ($mode, $users, $obj, $isdir, $acltxt) = @_;
+    # A baseline rebuild would discard named groups and explicit denies.
+    if (($mode eq 'add' || $mode eq 'remove') && $acltxt =~ /(?:^\s*group:|:(?:deny|audit|alarm)\s*$)/m) {
+        if ($mode eq 'add') {
+            $LAST_MOD_MASK |= 4 unless add_users_acl($users,$obj,$acltxt,$isdir);
+        } else {
+            my %remove = map { $_ => 1 } split /\s+/, $users;
+            my @old = acl_lines($acltxt);
+            my @new = grep { !(/^user:([^:]+):.*:allow$/ && $remove{$1}) } @old;
+            if (@new && !write_ordered_acl($obj,\@old,\@new)) {
+                $LAST_MOD_MASK |= 8;
+                $STAT{stat_users_removed} += @old - @new;
+                $JOB->{planned_acl} = \@new if $JOB && $DRY_RUN;
+            }
+        }
+        return 0;
+    }
     if ($mode eq "reset") {
         if (!reset_acl_baseline_only($obj, $acltxt, $isdir)) { $LAST_MOD_MASK |= 2; }
     }
     elsif ($mode eq "add") {
-        if (!normalize_acl_if_bad($obj, $acltxt, $isdir, $ENFORCE_USERS_NL, $REMOVE_USERS_NL, 0)) {
+        my $result = normalize_acl_if_bad($obj, $acltxt, $isdir, $ENFORCE_USERS_NL, $REMOVE_USERS_NL, 0, $users);
+        return 1 if $result == 2;
+        if (!$result) {
             $LAST_MOD_MASK |= 2;
-            my ($rc, $txt) = get_acl_safe($obj); return 1 if ($rc); $acltxt = $txt;
         }
-        if (!add_users_acl($users, $obj, $acltxt, $isdir)) { $LAST_MOD_MASK |= 4; }
+        elsif (!add_users_acl($users, $obj, $acltxt, $isdir)) { $LAST_MOD_MASK |= 4; }
     }
     elsif ($mode eq "remove") {
-        if (!remove_users_acl_rebuild($users, $obj, $acltxt, $isdir)) {
+        my $result = remove_users_acl_rebuild($users, $obj, $acltxt, $isdir);
+        return 1 if $result == 2;
+        if (!$result) {
             $LAST_MOD_MASK |= 8;
         }
         else {
@@ -1353,7 +1265,23 @@ sub apply_mode_to_obj
         if (!normalize_acl_if_bad($obj, $acltxt, $isdir, $ENFORCE_USERS_NL, $REMOVE_USERS_NL, 1)) { $LAST_MOD_MASK |= 2; }
     }
     elsif ($mode eq "audit_posix") {
-        if (posix_reset($obj) == 0) { $LAST_MOD_MASK |= 1; my ($rc, $txt) = get_acl_safe($obj); return 1 if ($rc); $acltxt = $txt; }
+        my $result = posix_reset($obj, $isdir);
+        if ($result > 1) {
+            $STAT{stat_write_errors}++;
+            _log_line("ERROR: POSIX update failed for $obj: $!");
+            return 1;
+        }
+        if (!$result) {
+            $LAST_MOD_MASK |= 1;
+            unless ($DRY_RUN) {
+                my ($rc, $txt) = get_acl_safe($obj);
+                if ($rc || !$txt) {
+                    $STAT{stat_acl_read_errors}++;
+                    return 1;
+                }
+                $acltxt = $txt;
+            }
+        }
         if (!normalize_acl_if_bad($obj, $acltxt, $isdir, $ENFORCE_USERS_NL, $REMOVE_USERS_NL, 1)) { $LAST_MOD_MASK |= 2; }
     }
     elsif ($mode eq "user_rights") {
@@ -1365,167 +1293,189 @@ sub apply_mode_to_obj
     return 0;
 }
 
-sub handle_object
-{
-    my ($mode, $users, $obj) = @_;
-    $LAST_MOD_MASK = 0;
-    my $isdir = (-d $obj) ? 1 : 0;
-    my ($rc, $acltxt) = get_acl_safe($obj);
-    if ($rc) {
-        if ($rc == 1) { $STAT{stat_missing_objects}++; }
-        else { $STAT{stat_acl_read_errors}++; }
-        return 1;
-    }
-    if (apply_mode_to_obj($mode, $users, $obj, $isdir, $acltxt)) {
-        return 1;
-    }
-    return ($LAST_MOD_MASK != 0) ? 0 : 1;
-}
-
-sub handle_object_with_acl
-{
-    my ($mode, $users, $obj, $acltxt, $isdir) = @_;
-    $LAST_MOD_MASK = 0;
-    if (!defined $isdir) {
-        $isdir = (-d $obj) ? 1 : 0;
-    }
-    if (!defined $acltxt || $acltxt eq "") {
-        $STAT{stat_acl_read_errors}++;
-        return 1;
-    }
-    if (apply_mode_to_obj($mode, $users, $obj, $isdir, $acltxt)) {
-        return 1;
-    }
-    return ($LAST_MOD_MASK != 0) ? 0 : 1;
-}
-
 sub process_acl_block
 {
-    my ($mode, $users, $obj, $acltxt) = @_;
+    my ($mode,$users,$obj,$acltxt) = @_;
+    publish_progress($obj);
     $STAT{stat_scanned}++;
-    my $isdir = (-d $obj) ? 1 : 0;
+    my @st = lstat($obj);
+    if (@st && !$CROSS_MOUNTS && defined $JOB->{device} && $st[0] != $JOB->{device}) {
+        $STAT{skipped_mounts}++;
+        return;
+    }
+    if (!@st || -l _ || !(-d _ || -f _)) {
+        $STAT{stat_missing_objects}++;
+        record_detail($obj,'Missing or unsupported object','','Skipped');
+        return;
+    }
+    my $isdir = -d _ ? 1 : 0;
     $isdir ? $STAT{stat_dirs}++ : $STAT{stat_files}++;
-    if (!handle_object_with_acl($mode, $users, $obj, $acltxt, $isdir)) {
+    my @lines = acl_lines($acltxt);
+    if (!valid_acl(\@lines)) {
+        $STAT{stat_acl_read_errors}++;
+        record_detail($obj,'Unreadable or unsupported NFSv4 ACL','','Skipped');
+        return;
+    }
+    return inspect_acl($obj,$isdir,\@lines,\@st) if $mode eq 'inspect';
+    return save_acl_row($obj,\@lines,\@st) if $mode eq 'backup';
+    $LAST_MOD_MASK = 0;
+    local $JOB->{commands} = [];
+    local $JOB->{planned_acl};
+    my $errors = run_errors();
+    if ($mode eq 'matrix') {
+        $LAST_MOD_MASK = 16 unless apply_matrix($obj,$isdir,\@lines,$JOB->{rows});
+    } else {
+        apply_mode_to_obj($mode,$users,$obj,$isdir,$acltxt);
+    }
+    if (run_errors() > $errors && $mode ne 'matrix') {
+        record_detail($obj,'Operation incomplete',join("\n",@lines),'Check log');
+    }
+    if ($LAST_MOD_MASK) {
         $modified_mask |= $LAST_MOD_MASK;
         $isdir ? $STAT{stat_dirs_modified}++ : $STAT{stat_files_modified}++;
-    }
-    if ($PROGRESS_EVERY && ($STAT{stat_scanned} % $PROGRESS_EVERY) == 0) {
-        _log_line(sprintf("Processing: %d (dirs_mod:%d files_mod:%d)",
-            $STAT{stat_scanned}, $STAT{stat_dirs_modified}, $STAT{stat_files_modified}));
+        if ($DRY_RUN) {
+            my @old = @lines;
+            my @new = $JOB->{planned_acl} ? @{$JOB->{planned_acl}} : @lines;
+            unless ($JOB->{planned_acl}) {
+                for my $command (@{$JOB->{commands}}) {
+                    my @args = @$command;
+                    while (@args) {
+                        my $op = shift @args;
+                        if ($op eq '-b') { @new = (); next; }
+                        my $entries = shift @args;
+                        for my $entry (split /,/,$entries) {
+                            if ($op eq '-x') { @new = grep { $_ ne $entry } @new; }
+                            else { push @new,$entry; }
+                        }
+                    }
+                }
+            }
+            if ($LAST_MOD_MASK & 1) {
+                unshift @old,sprintf('%04o %s:%s',$st[2]&07777,@st[4,5]);
+                unshift @new,sprintf('%04o %s:%s',oct($isdir ? $MODE_DIR : $MODE_FILE),$POSIX_UID,$POSIX_GID);
+            }
+            record_detail($obj,decode_modified_mask($LAST_MOD_MASK),join("\n",@old),join("\n",@new));
+        }
     }
 }
 
 sub process_recursive_buffered
 {
     my ($mode, $users, $root) = @_;
-    my $xdev_flag = $CROSS_MOUNTS ? "" : "-xdev ";
-    my $cmd = "find "._quote_shell($root)." ".$xdev_flag."\\( -type d -o -type f \\) -print0 2>/dev/null | ".
-              "xargs -0 getfacl 2>/dev/null";
-    open my $fh, "-|", "sh", "-c", $cmd or return 1;
-    my ($cur, $acl) = ("", "");
-    while (my $line = <$fh>) {
-        chomp $line;
-        if ($line =~ /^# file: (.*)$/) {
-            if ($cur ne "") {
-                process_acl_block($mode, $users, $cur, $acl);
-            }
+    $JOB->{device} = (stat $root)[0];
+    open my $fh, "-|", find_command(), '-print0' or return 1;
+    my (@batch,$bytes);
+    while (1) {
+        my $obj;
+        { local $/ = "\0"; $obj = <$fh>; }
+        last unless defined $obj;
+        chop $obj;
+        if ($obj =~ /[\r\n]/) {
+            $STAT{stat_scan_errors}++;
+            record_detail($obj,'Unsupported newline in path','','Skipped');
+            next;
+        }
+        push @batch,$obj;
+        $bytes += length($obj)+1;
+        if (@batch >= 256 || $bytes >= 65536) {
+            process_acl_batch($mode,$users,\@batch);
+            @batch = ();
+            $bytes = 0;
+        }
+    }
+    my $ok = close $fh;
+    process_acl_batch($mode,$users,\@batch) if @batch;
+    return $ok && $STAT{stat_scanned} ? 0 : 1;
+}
+
+# Only act on paths returned by find. Keep one bounded batch in memory.
+sub process_acl_batch
+{
+    my ($mode,$users,$paths) = @_;
+    my @cmd = ('getfacl');
+    push @cmd,'-n' if $mode eq 'backup';
+    open my $acl,'-|',@cmd,@$paths or die "Cannot open getfacl\n";
+    my %wanted = map { $_ => 1 } @$paths;
+    my (%blocks,$cur);
+    while (<$acl>) {
+        if (/^# file: (.*)$/) {
             $cur = $1;
-            $acl = "";
-        }
-        else {
-            if ($cur ne "") {
-                $acl .= $line."\n";
-            }
+            die "Unexpected getfacl output\n" if !$wanted{$cur} || exists $blocks{$cur};
+            $blocks{$cur} = '';
+        } elsif (defined $cur) {
+            $blocks{$cur} .= $_;
         }
     }
-    close $fh;
-    if ($cur ne "") {
-        process_acl_block($mode, $users, $cur, $acl);
+    my $ok = close $acl;
+    $STAT{stat_scan_errors}++ unless $ok;
+    for my $path (@$paths) {
+        my $txt = $blocks{$path};
+        # Re-read individually if the batch was interrupted.
+        if (!$ok) {
+            my ($rc,$one) = get_acl_safe($path,$mode eq 'backup');
+            $txt = $rc ? '' : $one;
+        }
+        process_acl_block($mode,$users,$path,$txt);
     }
-    return 0;
 }
 
 sub process_single
 {
-    my ($mode, $users) = @_;
-    $STAT{stat_scanned}++;
-    (-d $TARGET) ? $STAT{stat_dirs}++ : $STAT{stat_files}++;
-    if (!handle_object($mode, $users, $TARGET)) {
-        $modified_mask |= $LAST_MOD_MASK;
-        (-d $TARGET) ? $STAT{stat_dirs_modified}++ : $STAT{stat_files_modified}++;
-    }
+    my ($mode,$users) = @_;
+    my ($rc,$txt) = get_acl_safe($TARGET,$mode eq 'backup');
+    process_acl_block($mode,$users,$TARGET,$rc ? '' : $txt);
     return 0;
 }
 
 sub process_recursive
 {
     my ($mode, $users) = @_;
-    my $root = $TARGET;
-    if ($TYPE eq "FILESYSTEM" && $MOUNTPOINT) {
-        $root = $MOUNTPOINT;
-    }
-    return 0 if (!process_recursive_buffered($mode, $users, $root));
-    _log_line("Buffered getfacl failed; no fallback enabled.");
+    return 0 if (!process_recursive_buffered($mode, $users, $TARGET));
+    $STAT{stat_scan_errors}++;
+    _log_line("ERROR: Recursive scan incomplete.");
     return 1;
 }
 
-sub zfs_get_prop
+sub run_zfs_change
 {
-    my ($ds, $p) = @_;
-    my ($rc, $out) = _cmd_out("zfs get -H -o value "._quote_shell($p)." "._quote_shell($ds));
-    return $out;
-}
-
-sub zfs_set_if_needed
-{
-    my ($p, $want) = @_;
-    my $cur = zfs_get_prop($DATASET, $p);
-    return 1 if (!$cur || $cur eq $want);
-    _log_line("Setting ZFS property: $p=$want (was: $cur)");
-    _run_cmd_mod("zfs set "._quote_shell("$p=$want")." "._quote_shell($DATASET));
-    $STAT{stat_zfs_props_changed}++;
+    my ($cmd) = @_;
+    if ($DRY_RUN) {
+        _log_line("DRY-RUN: $cmd");
+        return 1;
+    }
+    return 1 if _write_zfs($cmd);
+    _log_line("ERROR: $cmd failed");
     return 0;
 }
 
 sub enforce_zfs_props_run
 {
-    return 1 if (!$DATASET);
-    _log_line("---- enforce ZFS ACL properties ----");
-    my $changed_any = 0;
-    zfs_set_if_needed("acltype", $REC_ACLTYPE) && ($changed_any = 1);
-    zfs_set_if_needed("aclinherit", $REC_ACLINHERIT) && ($changed_any = 1);
-    zfs_set_if_needed("aclmode", $REC_ACLMODE) && ($changed_any = 1);
-    zfs_set_if_needed("xattr", $REC_XATTR) && ($changed_any = 1);
-    zfs_set_if_needed("atime", $REC_ATIME) && ($changed_any = 1);
-    _log_line("ZFS properties already match recommended values.") if (!$changed_any);
-    _log_line("------------------------------------");
-    return 0;
+    return 0 unless $DATASET;
+    my %recommended = (acltype => $REC_ACLTYPE, aclinherit => $REC_ACLINHERIT,
+        aclmode => $REC_ACLMODE, xattr => $REC_XATTR, atime => $REC_ATIME);
+    foreach my $row (@{ zfs_props_for_dataset($DATASET) }) {
+        my ($p, $cur) = @$row;
+        next if $cur eq $recommended{$p};
+        if ($cur eq "(unsupported/unknown)") {
+            _log_line("ERROR: Cannot read ZFS property $p");
+            return 0;
+        }
+        return 0 unless run_zfs_change("zfs set "._quote_shell("$p=$recommended{$p}")." "._quote_shell($DATASET));
+        $STAT{stat_zfs_props_changed}++;
+    }
+    _log_line("ZFS properties already match recommended values.") unless $STAT{stat_zfs_props_changed};
+    return 1;
 }
 
 sub load_policy_users
 {
+    my ($val) = @_;
     $ENFORCE_USERS_NL = "";
-    return "" if (!$DATASET && !$MOUNTPOINT);
-    if ($DATASET) {
-        my $val = get_acl_users_for_dataset($DATASET);
-        if ($val) {
-            my @u = split(/\s+/, $val);
-            my @users;
-            foreach my $u (@u) {
-                next if ($u eq '');
-                if ($u =~ /^JUID([0-9]+)$/) {
-                    push @users, $1;
-                }
-                elsif ($u =~ /^JGID([0-9]+)$/) {
-                    next;
-                }
-                else {
-                    push @users, $u;
-                }
-            }
-            $ENFORCE_USERS_NL = join("\n", @users);
-            return $ENFORCE_USERS_NL;
-        }
+    return "" if (!$DATASET && !$MOUNTPOINT && !length($val // ""));
+    if (defined $val && $val ne '') {
+        my ($names, $uid) = parse_acl_users_prop($val);
+        $ENFORCE_USERS_NL = merge_unique_users_nl("$names\n$uid");
+        return $ENFORCE_USERS_NL;
     }
     if ($MOUNTPOINT) {
         my ($rc, $acl) = get_acl_safe($MOUNTPOINT);
@@ -1541,13 +1491,22 @@ sub load_policy_users
             return $ENFORCE_USERS_NL;
         }
     }
-    return "";
+    _log_line("ERROR: Unable to read ACL policy");
+    return undef;
 }
 
 sub print_summary_run
 {
     _log_line("================ SUMMARY ================");
     _log_line("Scanned objects          : $STAT{stat_scanned} (dirs: $STAT{stat_dirs}, files: $STAT{stat_files})");
+    if ($JOB && $JOB->{mode} eq 'inspect') {
+        _log_line("Objects with differences : ".($STAT{differences} // 0));
+        _log_line("POSIX mismatches         : ".($STAT{posix_diff} // 0));
+        _log_line("ACL mismatches           : ".($STAT{acl_diff} // 0));
+        _log_line("Objects with duplicates  : ".($STAT{duplicates} // 0));
+    }
+    _log_line("Mount points skipped    : $STAT{skipped_mounts}") if $STAT{skipped_mounts};
+    _log_line("ACLs backed up          : $STAT{saved}") if $STAT{saved};
     _log_line("Directories modified    : $STAT{stat_dirs_modified}");
     _log_line("Files modified          : $STAT{stat_files_modified}");
     _log_line("Bad ACL normalized      : $STAT{stat_acl_normalized}");
@@ -1558,6 +1517,8 @@ sub print_summary_run
     _log_line("User rights changed     : $STAT{stat_user_rights_changed}");
     _log_line("Missing during scan     : $STAT{stat_missing_objects}");
     _log_line("ACL read errors         : $STAT{stat_acl_read_errors}");
+    _log_line("Write errors            : $STAT{stat_write_errors}");
+    _log_line("Scan errors             : $STAT{stat_scan_errors}");
     _log_line("Modification summary    : ".decode_modified_mask($modified_mask));
     if ($TYPE eq "FILESYSTEM" && $DATASET) {
         _log_line("ZFS props changed       : $STAT{stat_zfs_props_changed}");
@@ -1569,8 +1530,9 @@ sub print_summary_run
 sub run_acl_manager
 {
     my (%opt) = @_;
+    local $JOB = { %opt, start=>Time::HiRes::time(), phase=>'Preparing' };
     @RUN_LOG = ();
-    $RUN_LOG_FH = undef;
+    local $RUN_LOG_FH;
     $RUN_LOG_FILE = $opt{log_file} || '';
     if ($RUN_LOG_FILE) {
         if (open my $fh, '>', $RUN_LOG_FILE) {
@@ -1579,35 +1541,57 @@ sub run_acl_manager
             $| = 1;
             select($old);
         }
+        else {
+            die "Cannot open run log: $!";
+        }
     }
     init_config_run();
     reset_stats();
 
-    $TARGET = $opt{target} || "";
-    $DRY_RUN = $opt{dry_run} ? 1 : 0;
+    $TARGET = _normalize_path($opt{target});
+    my $mode = $opt{mode} || "";
+    $DRY_RUN = ($opt{dry_run} || $mode eq 'inspect') ? 1 : 0;
+    publish_progress($TARGET,1);
     $CROSS_MOUNTS = $opt{cross_mounts} ? 1 : 0;
 
     my $info = detect_target_info($TARGET);
+    if (!$info->{exists} || $TARGET !~ m{^/} || $TARGET =~ /[\r\n\0]/ || $TARGET =~ m{(?:^|/)\.\.(?:/|$)} || -l $TARGET) {
+        _log_line("ERROR: Expected an existing absolute path without a final symlink");
+        return \@RUN_LOG;
+    }
+    if (!$DRY_RUN && defined(&is_readonly_mode) && &is_readonly_mode()) {
+        _log_line("ERROR: Webmin is in read-only mode");
+        return \@RUN_LOG;
+    }
     $TYPE = $info->{type} || "OTHER";
     $DATASET = $info->{dataset} || "";
     $MOUNTPOINT = $info->{mountpoint} || "";
 
     $PROFILE = $opt{profile} || $info->{profile} || "MEDIA";
     apply_profile();
+    ($MODE_DIR, $MODE_FILE) = profile_modes($PROFILE, $opt{custom_mode_file} // $info->{custom_mode_file}, $opt{custom_mode_dir} // $info->{custom_mode_dir});
 
-    $POSIX_UID = $info->{posix_uid} || "";
-    $POSIX_GID = $info->{posix_gid} || "";
+    $POSIX_UID = $info->{posix_uid};
+    $POSIX_GID = $info->{posix_gid};
     $POSIX_OWNER = "";
     $POSIX_GROUP = "";
 
+    if (($mode eq 'audit_posix' || $mode eq 'inspect') && !!$opt{base_owner} != !!$opt{base_group}) {
+        die "Set both owner and group or leave both blank\n";
+    }
     if ($opt{base_owner} && $opt{base_group}) {
         my $uid = getpwnam($opt{base_owner});
+        # Never silently substitute the target owner for an unknown account.
         my $gid = getgrnam($opt{base_group});
         if (defined $uid && defined $gid) {
             $POSIX_UID = $uid;
             $POSIX_GID = $gid;
             $POSIX_OWNER = $opt{base_owner};
             $POSIX_GROUP = $opt{base_group};
+        }
+        elsif ($mode eq 'audit_posix' || $mode eq 'inspect') {
+            _log_line("ERROR: Unknown owner or group");
+            return \@RUN_LOG;
         }
     }
     elsif (($PROFILE eq 'JAILMEDIA' || $PROFILE eq 'JAILEXEC') &&
@@ -1621,16 +1605,35 @@ sub run_acl_manager
 
     $ENFORCE_USERS_NL = "";
     $REMOVE_USERS_NL = "";
-    load_policy_users();
-
-    my $mode = $opt{mode} || "";
-    my $users = $opt{users} || "";
-    my @safe_users = _sanitize_user_list($users);
+    if ($mode !~ /\A(?:inspect|matrix|backup|restore|reset|add|remove|audit_acl|audit_posix|user_rights)\z/) {
+        _log_line("ERROR: Invalid operation");
+        return \@RUN_LOG;
+    }
+    if ($mode eq 'matrix') {
+        $JOB->{rows} = parse_matrix($opt{matrix});
+        die "Select matrix rows\n" unless @{$JOB->{rows}};
+    }
+    if ($mode =~ /^(?:inspect|add|remove|audit_acl|audit_posix)$/) {
+        if ($info->{policy_error}) {
+            _log_line("ERROR: Cannot read dataset ACL policy");
+            return \@RUN_LOG;
+        }
+        my $policy = $info->{acl_users};
+        if ($opt{use_form_policy} && $mode =~ /^(?:inspect|audit_acl|audit_posix)$/) {
+            $policy = build_acl_users_prop_value(@opt{qw(users jail_uid jail_gid)});
+        }
+        return \@RUN_LOG unless defined load_policy_users($policy);
+    }
+    my $users = $opt{users} // "";
+    my %seen;
+    my @safe_users = grep { defined $_ && !$seen{$_}++ }
+                     map { normalize_acl_user_token($_) } _sanitize_user_list($users);
     $users = join(' ', @safe_users);
     if (($mode eq "add" || $mode eq "remove" || $mode eq "user_rights") && $users eq "") {
         _log_line("ERROR: users required for $mode");
         return \@RUN_LOG;
     }
+    $REMOVE_USERS_NL = join("\n", @safe_users) if $mode eq "remove";
     if ($mode eq "user_rights") {
         $UR_MODE = $opt{rights} || "";
         if ($UR_MODE ne "add" && $UR_MODE ne "revoke") {
@@ -1643,20 +1646,38 @@ sub run_acl_manager
         }
         $UR_CREATE_FLAG = $opt{create_missing} ? 1 : 0;
     }
+    if ($mode eq 'backup' || $mode eq 'inspect') {
+        $opt{snapshot} = $opt{enforce_zfs} = 0;
+    }
     if ($opt{snapshot} && $TYPE eq "FILESYSTEM" && $DATASET) {
         my @t = localtime(time());
         my $ts = sprintf("%04d-%02d-%02d_%02d%02d%02d",
             $t[5]+1900, $t[4]+1, $t[3], $t[2], $t[1], $t[0]);
-        _run_cmd_mod("zfs snapshot "._quote_shell($DATASET."\@acl-$ts"));
+        return \@RUN_LOG unless run_zfs_change("zfs snapshot "._quote_shell($DATASET."\@acl-$ts"));
     }
     if ($opt{enforce_zfs}) {
-        enforce_zfs_props_run();
+        return \@RUN_LOG unless enforce_zfs_props_run();
     }
 
-    if ($opt{recursive}) { process_recursive($mode, $users); }
+    if ($mode ne 'restore') {
+        $JOB->{total} = $opt{recursive} ? 0 : 1;
+        if ($opt{recursive} && $opt{precount}) {
+            $JOB->{phase} = 'Counting';
+            publish_progress($TARGET,1);
+            $JOB->{total} = count_targets();
+        }
+    }
+    $JOB->{phase} = 'Processing';
+    $JOB->{work_start} = Time::HiRes::time();
+    publish_progress($TARGET,1);
+    if ($mode eq 'restore') { restore_rows($opt{restore_fh}); }
+    elsif ($opt{recursive}) { process_recursive($mode, $users); }
     else { process_single($mode, $users); }
 
+    $JOB->{phase} = run_errors() ? 'Incomplete' : 'Finished';
+    publish_progress('',1);
     print_summary_run();
+    $opt{result}->{status} = run_errors() ? 'incomplete' : 'done' if $opt{result};
     if ($RUN_LOG_FH) {
         close $RUN_LOG_FH;
         $RUN_LOG_FH = undef;

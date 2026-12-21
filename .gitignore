@@ -1,0 +1,9 @@
+/run_logs/
+/.vscode/
+/.qodo/
+/WebminCore.pm
+/ui-lib.pl
+/web-lib.pl
+/web-lib-funcs.pl
+/*.wbm.gz
+/*.wbm.gz.sha256

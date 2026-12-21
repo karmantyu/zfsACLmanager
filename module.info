@@ -1,5 +1,6 @@
 desc=ZFS ACL Manager
 name=zfsaclmanager
+version=2.0
 longdesc_en=ZFS ACL administration utility for webmin
 category=hardware
 os_support=freebsd solaris
